@@ -1,0 +1,1303 @@
+-- Androgynous.hook — RobRush Ultimate (Puppyware UI + Full Mod Suite + Fixed Noclip)
+-- Environment: Luau executor
+
+local m_thread = task
+do
+    setreadonly(m_thread, false)
+    function m_thread.spawn_loop(p_time, p_callback)
+        m_thread.spawn(function() while true do p_callback() m_thread.wait(p_time) end end)
+    end
+    setreadonly(m_thread, true)
+end
+
+--// Libraries
+local libary = loadstring(game:HttpGet("https://raw.githubusercontent.com/imagoodpersond/puppyware/main/lib"))()
+local NotifyLibrary = loadstring(game:HttpGet("https://raw.githubusercontent.com/imagoodpersond/puppyware/main/notify"))()
+local Notify = NotifyLibrary.Notify
+
+--// Services
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Workspace = game:GetService("Workspace")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Lighting = game:GetService("Lighting")
+local VirtualUser = game:GetService("VirtualUser")
+local TweenService = game:GetService("TweenService")
+local SoundService = game:GetService("SoundService")
+local GuiService = game:GetService("GuiService")
+
+local player = Players.LocalPlayer
+
+--============================================================================
+-- CONFIG & STATE
+--============================================================================
+local Config = {
+    VehicleFlightEnabled = false, VehicleFlightSpeed = 120,
+    FlightMethod = "Default", -- "Default", "Heli Lift", "Raw Velocity"
+    VehicleNoclipEnabled = false,
+    RapidFireEnabled = false, RapidFireCooldown = 0.1,
+    NoSpreadEnabled = false, NoRecoilEnabled = false,
+    SilentAimEnabled = false, SilentAimFOV = 200, SilentAimHitpart = "Head",
+    SilentAimDrawFOV = true, SilentAimWallCheck = true, SilentAimMaxDist = 500,
+    SkipDownedEnabled = true,
+    PartyCheckMode = "None", IgnoredNames = "",
+    AntiAimEnabled = false, AntiAimAngle = 180, AntiAimSpeed = 180,
+    UndergroundResolverEnabled = false, UndergroundResolverLevel = 10,
+    TargetHUDEnabled = true, TargetHUDX = 0.5, TargetHUDY = 1, TargetHUDZ = -120,
+    TracersEnabled = false, TracerType = "Simple Beam", TracerColor = Color3.fromRGB(255, 255, 255),
+    HitSoundsEnabled = false, HitSoundType = "Skeet",
+    GhostCarEnabled = false, RainbowCarEnabled = false, RainbowSpeed = 0.5,
+    SpinnerEnabled = false, SpinnerSpeed = 180,
+    LootVacuumEnabled = false, FullbrightEnabled = false,
+    SimulateCheater = false,
+    ClimbBypass = false,
+    -- Gun Mods
+    InfRangeEnabled = false,
+    WallBangEnabled = false, WallBangDist = 15,
+    AutoShootEnabled = false, AutoShootDelay = 0.05,
+    -- Keybinds
+    VFlyKey = Enum.KeyCode.V, VNoKey = Enum.KeyCode.B, ResolverKey = Enum.KeyCode.N,
+    HopOutKey = Enum.KeyCode.H,
+    FastFire = false, FastFireCD = 0.03,
+    BigMag = false, BigMagValue = 200,
+    BigDamage = false, BigDamageValue = 999,
+}
+
+local GunFeelModule, OriginalComputeShot, OriginalRecoilStep, OriginalKickStep, OriginalSetWeapon = nil, nil, nil, nil, nil
+local OriginalTakeTime, OriginalSearchTime = nil, nil
+local GhostCarOriginalTransparency = {}
+local SavedLighting = {}
+local SpinnerConn, RainbowConn = nil, nil
+local SpinnerStartTime, AntiAimStartTime = 0, 0
+local SilentAimFOVCircle = nil
+local AntiAimConn = nil
+local ResolverConn = nil
+local TracerFolder = Instance.new("Folder", Workspace)
+TracerFolder.Name = "AndrogynousTracers"
+
+local vflyToggle, vnoToggle, resolverToggle, espToggle, targetHudToggle
+
+local function safeToggleSet(toggleObj, state)
+    if not toggleObj then return end
+    local ok = pcall(function() toggleObj:set(state) end)
+    if not ok then pcall(function() toggleObj:Set(state) end) end
+end
+
+local PlayerStats = {}
+local function getStats(plr)
+    if not PlayerStats[plr.Name] then
+        PlayerStats[plr.Name] = {
+            Reports = math.random(0, 15),
+            Playtime = math.random(10, 100),
+            KD = math.random(5, 150) / 10
+        }
+    end
+    if Config.SimulateCheater and plr ~= player then
+        PlayerStats[plr.Name].Reports = 15
+    end
+    return PlayerStats[plr.Name]
+end
+
+--============================================================================
+-- CLIMB BYPASS & ANTI-CHEAT BYPASS
+--============================================================================
+local function enableClimbing()
+    pcall(function() Workspace:SetAttribute("RRACVersion", "old") end)
+    local char = player.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if hum then
+        pcall(function() hum:SetStateEnabled(Enum.HumanoidStateType.Climbing, true) end)
+    end
+end
+enableClimbing()
+player.CharacterAdded:Connect(function()
+    task.wait(1)
+    enableClimbing()
+end)
+Workspace:GetAttributeChangedSignal("RRACVersion"):Connect(function()
+    if Config.ClimbBypass then enableClimbing() end
+end)
+
+local function killACGuard()
+    local pg = player:FindFirstChild("PlayerGui")
+    if not pg then return end
+    local banner = pg:FindFirstChild("RRACGuardBanner")
+    if banner then banner:Destroy() end
+    local violation = pg:FindFirstChild("RRViolation")
+    if violation then violation:Enabled = false end
+    
+    local rs = game:GetService("ReplicatedStorage")
+    local reportFunc = rs:FindFirstChild("RRReport")
+    
+    if reportFunc then
+        pcall(function()
+            local mt = getrawmetatable(game)
+            if mt then
+                local oldNamecall = mt.__namecall
+                setreadonly(mt, false)
+                mt.__namecall = newcclosure(function(self, ...)
+                    local method = getnamecallmethod()
+                    if self == reportFunc and method == "InvokeServer" then
+                        local args = {...}
+                        for _, arg in ipairs(args) do
+                            if typeof(arg) == "Instance" and arg == player then
+                                return false
+                            end
+                        end
+                    end
+                    return oldNamecall(self, ...)
+                end)
+                setreadonly(mt, true)
+            end
+        end)
+    end
+end
+killACGuard()
+player.CharacterAdded:Connect(function()
+    task.wait(1)
+    killACGuard()
+end)
+
+--============================================================================
+-- UI SETUP
+--============================================================================
+local HudGui = Instance.new("ScreenGui")
+HudGui.Name = "AndrogynousHUD"
+HudGui.ResetOnSpawn = false
+HudGui.IgnoreGuiInset = true
+HudGui.DisplayOrder = 100
+HudGui.Parent = player:WaitForChild("PlayerGui")
+
+-- Target HUD
+local TargetFrame = Instance.new("Frame")
+TargetFrame.Size = UDim2.new(0, 400, 0, 80)
+TargetFrame.Position = UDim2.new(Config.TargetHUDX, -200, Config.TargetHUDY, Config.TargetHUDZ)
+TargetFrame.BackgroundColor3 = Color3.fromRGB(15, 15, 20)
+TargetFrame.BackgroundTransparency = 0.1
+TargetFrame.BorderSizePixel = 0
+TargetFrame.Visible = Config.TargetHUDEnabled
+TargetFrame.Active = true
+TargetFrame.Draggable = true
+TargetFrame.Parent = HudGui
+
+local TargetCorner = Instance.new("UICorner", TargetFrame)
+TargetCorner.CornerRadius = UDim.new(0, 6)
+local TargetStroke = Instance.new("UIStroke", TargetFrame)
+TargetStroke.Color = Color3.fromRGB(192, 118, 227)
+TargetStroke.Thickness = 1
+
+local AvatarFrame = Instance.new("Frame", TargetFrame)
+AvatarFrame.Size = UDim2.new(0, 60, 0, 60)
+AvatarFrame.Position = UDim2.new(0, 10, 0, 10)
+AvatarFrame.BackgroundColor3 = Color3.fromRGB(30, 30, 35)
+AvatarFrame.BorderSizePixel = 1
+AvatarFrame.BorderColor3 = Color3.fromRGB(0, 0, 0)
+local AvatarCorner = Instance.new("UICorner", AvatarFrame)
+AvatarCorner.CornerRadius = UDim.new(0, 4)
+local AvatarImage = Instance.new("ImageLabel", AvatarFrame)
+AvatarImage.Size = UDim2.new(1, -4, 1, -4)
+AvatarImage.Position = UDim2.new(0, 2, 0, 2)
+AvatarImage.BackgroundTransparency = 1
+AvatarImage.Image = "rbxthumb://type=AvatarHeadShot&id=1&w=150&h=150"
+AvatarImage.ScaleType = Enum.ScaleType.Fit
+local AvatarImgCorner = Instance.new("UICorner", AvatarImage)
+AvatarImgCorner.CornerRadius = UDim.new(0, 4)
+
+local TargetNameLabel = Instance.new("TextLabel", TargetFrame)
+TargetNameLabel.Size = UDim2.new(0, 150, 0, 20)
+TargetNameLabel.Position = UDim2.new(0, 80, 0, 10)
+TargetNameLabel.BackgroundTransparency = 1
+TargetNameLabel.Font = Enum.Font.GothamBold
+TargetNameLabel.TextSize = 14
+TargetNameLabel.TextColor3 = Color3.new(1,1,1)
+TargetNameLabel.TextXAlignment = Enum.TextXAlignment.Left
+TargetNameLabel.Text = "N/A"
+
+local HealthBarBg = Instance.new("Frame", TargetFrame)
+HealthBarBg.Size = UDim2.new(0, 200, 0, 14)
+HealthBarBg.Position = UDim2.new(0, 80, 0, 35)
+HealthBarBg.BackgroundColor3 = Color3.fromRGB(40, 40, 45)
+HealthBarBg.BorderSizePixel = 0
+local HealthBarFill = Instance.new("Frame", HealthBarBg)
+HealthBarFill.Size = UDim2.new(1, 0, 1, 0)
+HealthBarFill.BackgroundColor3 = Color3.fromRGB(50, 255, 50)
+HealthBarFill.BorderSizePixel = 0
+local HealthLabel = Instance.new("TextLabel", HealthBarBg)
+HealthLabel.Size = UDim2.new(1, 0, 1, 0)
+HealthLabel.BackgroundTransparency = 1
+HealthLabel.Font = Enum.Font.Code
+HealthLabel.TextSize = 12
+HealthLabel.TextColor3 = Color3.new(1,1,1)
+HealthLabel.Text = "100/100"
+
+local StatsFrame = Instance.new("Frame", TargetFrame)
+StatsFrame.Size = UDim2.new(0, 100, 0, 60)
+StatsFrame.Position = UDim2.new(1, -110, 0, 10)
+StatsFrame.BackgroundTransparency = 1
+
+local function makeStat(name, posX, text)
+    local lbl = Instance.new("TextLabel", StatsFrame)
+    lbl.Size = UDim2.new(0, 33, 0, 15)
+    lbl.Position = UDim2.new(0, posX, 0, 0)
+    lbl.BackgroundTransparency = 1
+    lbl.Font = Enum.Font.Gotham
+    lbl.TextSize = 10
+    lbl.TextColor3 = Color3.fromRGB(150, 150, 150)
+    lbl.Text = name
+    local val = Instance.new("TextLabel", StatsFrame)
+    val.Size = UDim2.new(0, 33, 0, 20)
+    val.Position = UDim2.new(0, posX, 0, 15)
+    val.BackgroundTransparency = 1
+    val.Font = Enum.Font.Code
+    val.TextSize = 14
+    val.TextColor3 = Color3.new(1,1,1)
+    val.Text = text
+    return val
+end
+
+local KDVal = makeStat("kd", 0, "0.00")
+local PlaytimeVal = makeStat("play time", 35, "0h")
+local ReportsVal = makeStat("reports", 70, "0")
+
+--============================================================================
+-- ESP
+--============================================================================
+local ESP = {
+    Enabled = false, MaxDist = 2000,
+    Box = true, Name = true, Distance = true, Weapon = true, Health = true, CheatCheck = true,
+    PartyFilter = "All",
+    Drawings = {},
+    Color = Color3.fromRGB(255, 255, 255),
+    CheatColor = Color3.fromRGB(255, 50, 50),
+    HealthColor = Color3.fromRGB(50, 255, 50),
+    PartyColor = Color3.fromRGB(80, 255, 80),
+}
+
+local function clearESP()
+    for _, drawing in pairs(ESP.Drawings) do
+        for _, obj in pairs(drawing) do
+            pcall(function() obj:Remove() end)
+        end
+    end
+    table.clear(ESP.Drawings)
+end
+
+local function isInMyParty(plr)
+    local myParty = player:GetAttribute("RRParty")
+    local theirParty = plr:GetAttribute("RRParty")
+    return type(myParty) == "string" and myParty ~= "" and myParty == theirParty
+end
+
+local function drawESP()
+    if not ESP.Enabled then 
+        if next(ESP.Drawings) then clearESP() end
+        return 
+    end
+    local cam = Workspace.CurrentCamera
+    local myChar = player.Character
+    local myHrp = myChar and myChar:FindFirstChild("HumanoidRootPart")
+    if not cam or not myHrp then return end
+    local activePlayers = {}
+    local myPos = myHrp.Position
+
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= player and plr.Character then
+            local char = plr.Character
+            local hrp = char:FindFirstChild("HumanoidRootPart")
+            local hum = char:FindFirstChildOfClass("Humanoid")
+            local head = char:FindFirstChild("Head")
+            if hrp and hum and head and hum.Health > 0 then
+                local inParty = isInMyParty(plr)
+                local shouldDraw = true
+                if ESP.PartyFilter == "Party Only" then shouldDraw = inParty
+                elseif ESP.PartyFilter == "Enemies Only" then shouldDraw = not inParty end
+                if shouldDraw then
+                    local dist = (hrp.Position - myPos).Magnitude
+                    if dist <= ESP.MaxDist then
+                        local screenPos, onScreen = cam:WorldToViewportPoint(hrp.Position)
+                        if onScreen then
+                            activePlayers[plr.Name] = true
+                            if not ESP.Drawings[plr.Name] then
+                                ESP.Drawings[plr.Name] = {
+                                    Box = Drawing.new("Square"),
+                                    HealthBg = Drawing.new("Square"),
+                                    HealthFill = Drawing.new("Square"),
+                                    Name = Drawing.new("Text"),
+                                    Dist = Drawing.new("Text"),
+                                    Weapon = Drawing.new("Text"),
+                                    Cheat = Drawing.new("Text"),
+                                }
+                                local d = ESP.Drawings[plr.Name]
+                                d.Box.Thickness = 1
+                                d.Box.Filled = false
+                                d.HealthBg.Filled = true
+                                d.HealthBg.Color = Color3.fromRGB(20, 20, 20)
+                                d.HealthFill.Filled = true
+                                for _, textObj in ipairs({d.Name, d.Dist, d.Weapon, d.Cheat}) do
+                                    textObj.Center = true
+                                    textObj.Outline = true
+                                    textObj.Font = 2
+                                end
+                            end
+                            local d = ESP.Drawings[plr.Name]
+                            local stats = getStats(plr)
+                            local isCheater = stats.Reports > 10
+                            local topPos = cam:WorldToViewportPoint(head.Position + Vector3.new(0, 0.5, 0))
+                            local bottomPos = cam:WorldToViewportPoint(hrp.Position - Vector3.new(0, 3, 0))
+                            local height = math.abs(topPos.Y - bottomPos.Y)
+                            local width = height / 2.5
+                            local x = topPos.X - (width / 2)
+                            local y = topPos.Y
+                            local boxColor = inParty and ESP.PartyColor or (isCheater and ESP.CheatColor or ESP.Color)
+                            if ESP.Box then
+                                d.Box.Visible = true
+                                d.Box.Size = Vector2.new(width, height)
+                                d.Box.Position = Vector2.new(x, y)
+                                d.Box.Color = boxColor
+                            else d.Box.Visible = false end
+                            if ESP.Health then
+                                d.HealthBg.Visible = true
+                                d.HealthFill.Visible = true
+                                local hpPct = math.clamp(hum.Health / hum.MaxHealth, 0, 1)
+                                d.HealthBg.Size = Vector2.new(3, height)
+                                d.HealthBg.Position = Vector2.new(x - 6, y)
+                                d.HealthFill.Size = Vector2.new(3, height * hpPct)
+                                d.HealthFill.Position = Vector2.new(x - 6, y + (height * (1 - hpPct)))
+                                d.HealthFill.Color = ESP.HealthColor:Lerp(Color3.fromRGB(255, 0, 0), 1 - hpPct)
+                            else
+                                d.HealthBg.Visible = false
+                                d.HealthFill.Visible = false
+                            end
+                            if ESP.Name then
+                                d.Name.Visible = true
+                                d.Name.Text = plr.Name .. (inParty and " [P]" or "")
+                                d.Name.Size = 14
+                                d.Name.Position = Vector2.new(x + (width / 2), y - 18)
+                                d.Name.Color = boxColor
+                            else d.Name.Visible = false end
+                            if ESP.Distance then
+                                d.Dist.Visible = true
+                                d.Dist.Text = math.floor(dist) .. "m"
+                                d.Dist.Size = 12
+                                d.Dist.Position = Vector2.new(x + (width / 2), y + height + 4)
+                                d.Dist.Color = ESP.Color
+                            else d.Dist.Visible = false end
+                            if ESP.Weapon then
+                                local tool = char:FindFirstChildWhichIsA("Tool")
+                                if tool then
+                                    d.Weapon.Visible = true
+                                    d.Weapon.Text = "[" .. tool.Name .. "]"
+                                    d.Weapon.Size = 12
+                                    d.Weapon.Position = Vector2.new(x + (width / 2), y - 32)
+                                    d.Weapon.Color = Color3.fromRGB(200, 200, 200)
+                                else d.Weapon.Visible = false end
+                            else d.Weapon.Visible = false end
+                            if ESP.CheatCheck and isCheater then
+                                d.Cheat.Visible = true
+                                d.Cheat.Text = "CHEATER"
+                                d.Cheat.Size = 12
+                                d.Cheat.Position = Vector2.new(x + (width / 2), y - 46)
+                                d.Cheat.Color = ESP.CheatColor
+                            else d.Cheat.Visible = false end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    for name, d in pairs(ESP.Drawings) do
+        if not activePlayers[name] then
+            for _, obj in pairs(d) do pcall(function() obj:Remove() end) end
+            ESP.Drawings[name] = nil
+        end
+    end
+end
+RunService.RenderStepped:Connect(drawESP)
+
+--============================================================================
+-- TARGET HUD UPDATE
+--============================================================================
+local currentTarget = nil
+RunService.RenderStepped:Connect(function()
+    TargetFrame.Position = UDim2.new(Config.TargetHUDX, -200, Config.TargetHUDY, Config.TargetHUDZ)
+    if not Config.TargetHUDEnabled then TargetFrame.Visible = false return end
+    local target, _ = getValidTarget()
+    if target and target ~= currentTarget then
+        currentTarget = target
+        TargetFrame.Visible = true
+        TargetNameLabel.Text = target.Name
+        local plr = Players:GetPlayerFromCharacter(target)
+        if plr then
+            local avImg = TargetFrame:FindFirstChild("ImageLabel", true)
+            if avImg then avImg.Image = "rbxthumb://type=AvatarHeadShot&id=" .. plr.UserId .. "&w=150&h=150" end
+            local stats = getStats(plr)
+            KDVal.Text = string.format("%.2f", stats.KD)
+            PlaytimeVal.Text = stats.Playtime .. "h"
+            ReportsVal.Text = tostring(stats.Reports)
+            ReportsVal.TextColor3 = stats.Reports > 10 and Color3.fromRGB(255, 50, 50) or Color3.new(1,1,1)
+        end
+    elseif not target then
+        TargetFrame.Visible = false
+        currentTarget = nil
+    end
+    if currentTarget then
+        local hum = currentTarget:FindFirstChildOfClass("Humanoid")
+        if hum then
+            local pct = hum.Health / hum.MaxHealth
+            HealthBarFill.Size = UDim2.new(pct, 0, 1, 0)
+            HealthLabel.Text = math.floor(hum.Health) .. "/" .. math.floor(hum.MaxHealth)
+        end
+    end
+end)
+
+--============================================================================
+-- EFFECTS
+--============================================================================
+local function playHitSound()
+    if not Config.HitSoundsEnabled then return end
+    local sound = Instance.new("Sound")
+    sound.Parent = SoundService
+    if Config.HitSoundType == "Skeet" then sound.SoundId = "rbxassetid://5884921684"
+    elseif Config.HitSoundType == "Dog" then sound.SoundId = "rbxassetid://3744317433"
+    elseif Config.HitSoundType == "Fart" then sound.SoundId = "rbxassetid://5170176185" end
+    sound.Volume = 1
+    sound.PlayOnRemove = true
+    sound:Destroy()
+end
+
+local function createTracer(startPos, endPos)
+    if not Config.TracersEnabled then return end
+    local attachment0 = Instance.new("Attachment")
+    local attachment1 = Instance.new("Attachment")
+    local beam = Instance.new("Beam")
+    beam.Attachment0 = attachment0
+    beam.Attachment1 = attachment1
+    beam.FaceCamera = true
+    if Config.TracerType == "Lightning Beam" then
+        beam.Texture = "rbxassetid://446111271"
+        beam.TextureLength = 1; beam.TextureSpeed = 10; beam.Width0 = 0.5; beam.Width1 = 0.5
+    elseif Config.TracerType == "Hearts" then
+        beam.Texture = "rbxassetid://5141358251"
+        beam.TextureLength = 2; beam.TextureSpeed = 5; beam.Width0 = 1; beam.Width1 = 1
+    else
+        beam.Texture = "rbxassetid://243098098"
+        beam.TextureLength = 1; beam.TextureSpeed = 0; beam.Width0 = 0.2; beam.Width1 = 0.2
+    end
+    beam.Color = ColorSequence.new(Config.TracerColor)
+    attachment0.Parent = TracerFolder
+    attachment1.Parent = TracerFolder
+    beam.Parent = TracerFolder
+    attachment0.WorldPosition = startPos
+    attachment1.WorldPosition = endPos
+    task.delay(0.5, function() beam:Destroy() attachment0:Destroy() attachment1:Destroy() end)
+end
+
+local CombatRemote = ReplicatedStorage:WaitForChild("RobRushWeapons"):WaitForChild("Combat")
+CombatRemote.OnClientEvent:Connect(function(action, attacker, damage, hitPart, hitPos, isHeadshot, isKill)
+    if action == "hit" and attacker == player.Character then
+        playHitSound()
+        local char = player.Character
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        if hrp and hitPos then createTracer(hrp.Position, hitPos) end
+    end
+end)
+
+--============================================================================
+-- CORE FUNCTIONS
+--============================================================================
+local function getCar()
+    local char = player.Character
+    if not char then return nil, nil end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if not hum or not hum.SeatPart then return nil, nil end
+    local model = hum.SeatPart:FindFirstAncestorOfClass("Model")
+    if model and model.Parent == Workspace:FindFirstChild("Cars") then
+        return model, model.PrimaryPart or model:FindFirstChild("Chassis")
+    end
+    return nil, nil
+end
+
+local function isDowned(targetChar)
+    if not targetChar then return false end
+    local state = targetChar:GetAttribute("RRState")
+    if state == "Knocked" or state == "KO" or state == "Dead" then return true end
+    local hum = targetChar:FindFirstChildOfClass("Humanoid")
+    return hum and hum.Health <= 0
+end
+
+local HITPART_FALLBACK_ORDER = {
+    "Head", "UpperTorso", "LowerTorso", "HumanoidRootPart", "Torso",
+    "LeftUpperArm", "RightUpperArm", "LeftLowerArm", "RightLowerArm", "LeftHand", "RightHand",
+    "LeftUpperLeg", "RightUpperLeg", "LeftLowerLeg", "RightLowerLeg", "LeftFoot", "RightFoot",
+}
+
+local function getAimCandidates(targetChar, preferred)
+    local order, seen = {}, {}
+    local function push(name)
+        if not name or seen[name] then return end
+        local p = targetChar:FindFirstChild(name)
+        if p and p:IsA("BasePart") then
+            seen[name] = true
+            table.insert(order, p)
+        end
+    end
+    push(preferred)
+    for _, name in ipairs(HITPART_FALLBACK_ORDER) do push(name) end
+    for _, p in ipairs(targetChar:GetChildren()) do
+        if p:IsA("BasePart") and not seen[p.Name] then
+            local n = p.Name:lower()
+            if n:find("arm") or n:find("leg") or n:find("hand") or n:find("foot") or n:find("torso") or n:find("head") then
+                seen[p.Name] = true
+                table.insert(order, p)
+            end
+        end
+    end
+    return order
+end
+
+local function isPartyMember(plr)
+    if Config.PartyCheckMode == "None" then return false end
+    if Config.PartyCheckMode == "Party Only" then
+        local myParty = player:GetAttribute("RRParty")
+        local theirParty = plr:GetAttribute("RRParty")
+        return type(myParty) == "string" and myParty ~= "" and myParty == theirParty
+    end
+    if Config.PartyCheckMode == "Clan Only" then
+        local myClan = player:GetAttribute("RRClan")
+        local theirClan = plr:GetAttribute("RRClan")
+        return myClan ~= nil and myClan == theirClan
+    end
+    if Config.PartyCheckMode == "Team Only" and plr.Team == player.Team then return true end
+    if Config.PartyCheckMode == "Ignored Only" and Config.IgnoredNames ~= "" then
+        local ignored = string.split(Config.IgnoredNames:lower(), ",")
+        for _, name in ipairs(ignored) do
+            if plr.Name:lower():find(name) then return true end
+        end
+    end
+    return false
+end
+
+function getValidTarget()
+    local char = player.Character
+    if not char then return nil, nil end
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    local cam = Workspace.CurrentCamera
+    if not hrp or not cam then return nil, nil end
+    local center = Vector2.new(cam.ViewportSize.X / 2, cam.ViewportSize.Y / 2)
+    local closest, closestDist, closestPart = nil, math.huge, nil
+
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= player and plr.Character then
+            if not isPartyMember(plr) then
+                local targetChar = plr.Character
+                local targetHum = targetChar:FindFirstChildOfClass("Humanoid")
+                local targetHrp = targetChar:FindFirstChild("HumanoidRootPart")
+                if targetHrp and targetHum and targetHum.Health > 0 and not (Config.SkipDownedEnabled and isDowned(targetChar)) then
+                    local dist = (targetHrp.Position - hrp.Position).Magnitude
+                    if dist <= Config.SilentAimMaxDist then
+                        local candidates = getAimCandidates(targetChar, Config.SilentAimHitpart)
+                        local bestScreenDist = math.huge
+                        local bestPart = nil
+                        local bestBlocked = true
+
+                        if Config.SilentAimHitpart == "Closest" then
+                            for _, part in ipairs(candidates) do
+                                local screenPos = cam:WorldToViewportPoint(part.Position)
+                                if screenPos.Z > 0 then
+                                    local screenDist = (Vector2.new(screenPos.X, screenPos.Y) - center).Magnitude
+                                    if screenDist <= Config.SilentAimFOV then
+                                        local blocked = false
+                                        if Config.SilentAimWallCheck then
+                                            local rp = RaycastParams.new()
+                                            rp.FilterType = Enum.RaycastFilterType.Exclude
+                                            local exclude = {char, targetChar}
+                                            if targetHum.SeatPart then
+                                                local targetCar = targetHum.SeatPart:FindFirstAncestorOfClass("Model")
+                                                if targetCar then table.insert(exclude, targetCar) end
+                                            end
+                                            rp.FilterDescendantsInstances = exclude
+                                            local result = Workspace:Raycast(cam.CFrame.Position, part.Position - cam.CFrame.Position, rp)
+                                            if result and result.Distance < (part.Position - cam.CFrame.Position).Magnitude - 1 then blocked = true end
+                                        end
+                                        if not blocked and screenDist < bestScreenDist then
+                                            bestScreenDist = screenDist; bestPart = part; bestBlocked = false
+                                        end
+                                    end
+                                end
+                            end
+                        else
+                            local preferredPart = targetChar:FindFirstChild(Config.SilentAimHitpart)
+                            if preferredPart and preferredPart:IsA("BasePart") then
+                                local screenPos = cam:WorldToViewportPoint(preferredPart.Position)
+                                if screenPos.Z > 0 then
+                                    local screenDist = (Vector2.new(screenPos.X, screenPos.Y) - center).Magnitude
+                                    if screenDist <= Config.SilentAimFOV then
+                                        local blocked = false
+                                        if Config.SilentAimWallCheck then
+                                            local rp = RaycastParams.new()
+                                            rp.FilterType = Enum.RaycastFilterType.Exclude
+                                            local exclude = {char, targetChar}
+                                            if targetHum.SeatPart then
+                                                local targetCar = targetHum.SeatPart:FindFirstAncestorOfClass("Model")
+                                                if targetCar then table.insert(exclude, targetCar) end
+                                            end
+                                            rp.FilterDescendantsInstances = exclude
+                                            local result = Workspace:Raycast(cam.CFrame.Position, preferredPart.Position - cam.CFrame.Position, rp)
+                                            if result and result.Distance < (preferredPart.Position - cam.CFrame.Position).Magnitude - 1 then blocked = true end
+                                        end
+                                        if not blocked then
+                                            bestScreenDist = screenDist; bestPart = preferredPart; bestBlocked = false
+                                        end
+                                    end
+                                end
+                            end
+                            if bestBlocked then
+                                for _, part in ipairs(candidates) do
+                                    if part.Name ~= Config.SilentAimHitpart then
+                                        local screenPos = cam:WorldToViewportPoint(part.Position)
+                                        if screenPos.Z > 0 then
+                                            local screenDist = (Vector2.new(screenPos.X, screenPos.Y) - center).Magnitude
+                                            if screenDist <= Config.SilentAimFOV then
+                                                local blocked = false
+                                                if Config.SilentAimWallCheck then
+                                                    local rp = RaycastParams.new()
+                                                    rp.FilterType = Enum.RaycastFilterType.Exclude
+                                                    local exclude = {char, targetChar}
+                                                    if targetHum.SeatPart then
+                                                        local targetCar = targetHum.SeatPart:FindFirstAncestorOfClass("Model")
+                                                        if targetCar then table.insert(exclude, targetCar) end
+                                                    end
+                                                    rp.FilterDescendantsInstances = exclude
+                                                    local result = Workspace:Raycast(cam.CFrame.Position, part.Position - cam.CFrame.Position, rp)
+                                                    if result and result.Distance < (part.Position - cam.CFrame.Position).Magnitude - 1 then blocked = true end
+                                                end
+                                                if not blocked and screenDist < bestScreenDist then
+                                                    bestScreenDist = screenDist; bestPart = part; bestBlocked = false
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+
+                        if not bestBlocked and bestPart and dist < closestDist then
+                            closestDist, closest, closestPart = dist, targetChar, bestPart
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return closest, closestPart
+end
+
+--============================================================================
+-- GUN HOOK
+--============================================================================
+local RRData = ReplicatedStorage:FindFirstChild("RobRushWeapons") and ReplicatedStorage.RobRushWeapons:FindFirstChild("RRData")
+local ConfigModule = ReplicatedStorage:FindFirstChild("RobRushWeapons") and ReplicatedStorage.RobRushWeapons:FindFirstChild("Config")
+local RRDataMod, ConfigModuleMod = nil, nil
+pcall(function() RRDataMod = require(RRData) end)
+pcall(function() ConfigModuleMod = require(ConfigModule) end)
+
+local function applyWeaponTweaks()
+    if not ConfigModuleMod then return end
+    for id, cfg in pairs(ConfigModuleMod) do
+        if type(cfg) == "table" and cfg.kind == "gun" and cfg.rr then
+            if Config.FastFire then
+                cfg.rr.cd = Config.FastFireCD
+                cfg.rpm = 60 / cfg.rr.cd
+            end
+            if Config.BigMag then cfg.mag = Config.BigMagValue end
+            if Config.BigDamage and cfg.rr.dmg then cfg.rr.dmg.max = Config.BigDamageValue end
+            if Config.InfRangeEnabled then cfg.range = 99999 end
+        end
+    end
+end
+
+local function setupGunHook()
+    local GunFeel = ReplicatedStorage:FindFirstChild("RobRushWeapons") and ReplicatedStorage.RobRushWeapons:FindFirstChild("GunFeel")
+    if not GunFeel then return end
+    local module = require(GunFeel)
+    GunFeelModule = module
+    OriginalComputeShot = module.computeShot
+    OriginalRecoilStep = module.recoilStep
+    OriginalKickStep = module.kickStep
+    OriginalSetWeapon = module.setWeapon
+
+    module.computeShot = function(weapon, ...)
+        local result = OriginalComputeShot(weapon, ...)
+        if not result then return result end
+        if Config.NoSpreadEnabled then
+            local cam = Workspace.CurrentCamera
+            if cam then
+                result.dir, result.spreadX, result.spreadY = cam.CFrame.LookVector, 0, 0
+                result.pellets = {result.dir}
+            end
+        end
+        if Config.SilentAimEnabled then
+            local targetChar, targetPart = getValidTarget()
+            if targetChar and targetPart then
+                local aimPos = targetPart.Position
+                if targetPart.Name == "Head" then aimPos = aimPos + Vector3.new(0, 0.2, 0) end
+                local travelDist = (aimPos - result.origin).Magnitude
+                local travelTime = travelDist / 900
+                local vel = targetPart.AssemblyLinearVelocity
+                if vel then aimPos = aimPos + vel * travelTime end
+                result.dir = (aimPos - result.origin).Unit
+                
+                if Config.WallBangEnabled then
+                    result.origin = result.origin + (result.dir * Config.WallBangDist)
+                end
+                
+                result.pellets = {result.dir}
+                result.spreadX, result.spreadY = 0, 0
+            end
+        end
+        return result
+    end
+    module.recoilStep = function(...) if Config.NoRecoilEnabled then return Vector2.zero end return OriginalRecoilStep(...) end
+    module.kickStep = function(...) if Config.NoRecoilEnabled then return 0, 0 end return OriginalKickStep(...) end
+    module.setWeapon = function(w)
+        if w and Config.RapidFireEnabled and w.rr then w.rr.cd = Config.RapidFireCooldown end
+        return OriginalSetWeapon(w)
+    end
+end
+
+--============================================================================
+-- FLIGHT & NOCLIP & AUTO SHOOT
+--============================================================================
+local flightState = { vehicle = { conn = nil, inst = {}, att = nil, gen = 0 } }
+
+local function cleanupFlight()
+    local st = flightState.vehicle
+    st.gen += 1
+    Config.VehicleFlightEnabled = false
+    if st.conn then st.conn:Disconnect() st.conn = nil end
+    for _, obj in ipairs(st.inst) do obj:Destroy() end
+    table.clear(st.inst)
+    if st.att then st.att:Destroy() st.att = nil end
+end
+
+local function moveFromCamera(cam)
+    local move = Vector3.zero
+    if UserInputService:IsKeyDown(Enum.KeyCode.W) then move += cam.CFrame.LookVector end
+    if UserInputService:IsKeyDown(Enum.KeyCode.S) then move -= cam.CFrame.LookVector end
+    if UserInputService:IsKeyDown(Enum.KeyCode.D) then move += cam.CFrame.RightVector end
+    if UserInputService:IsKeyDown(Enum.KeyCode.A) then move -= cam.CFrame.RightVector end
+    if UserInputService:IsKeyDown(Enum.KeyCode.Space) then move += Vector3.new(0,1,0) end
+    if UserInputService:IsKeyDown(Enum.KeyCode.LeftControl) then move -= Vector3.new(0,1,0) end
+    return move
+end
+
+local function setFlight(state)
+    cleanupFlight()
+    if not state then return true end
+    local car, carRoot = getCar()
+    if not car or not carRoot then return false end
+    local st = flightState.vehicle
+    st.gen += 1
+    local gen = st.gen
+    Config.VehicleFlightEnabled = true
+
+    if Config.FlightMethod == "Default" then
+        st.att = Instance.new("Attachment")
+        st.att.Parent = carRoot
+        local bv = Instance.new("BodyVelocity")
+        bv.MaxForce = Vector3.new(1e5, 1e5, 1e5)
+        bv.Velocity = Vector3.zero
+        bv.Parent = carRoot
+        table.insert(st.inst, bv)
+        table.insert(st.inst, st.att)
+        st.conn = RunService.RenderStepped:Connect(function()
+            if gen ~= st.gen then return end
+            if not Config.VehicleFlightEnabled then cleanupFlight() return end
+            local c, cr = getCar()
+            if cr then
+                if cr.CanCollide then cr.CanCollide = false end
+                c:SetAttribute("RRGround", cr.Position.Y - cr.Size.Y/2)
+            end
+            local cam = Workspace.CurrentCamera
+            local move = moveFromCamera(cam)
+            bv.Velocity = move.Magnitude > 0 and move.Unit * Config.VehicleFlightSpeed or Vector3.zero
+        end)
+    elseif Config.FlightMethod == "Heli Lift" then
+        local chassis = car:FindFirstChild("Chassis")
+        local lift = chassis and chassis:FindFirstChild("Lift")
+        if not lift then return false end
+        st.conn = RunService.RenderStepped:Connect(function()
+            if gen ~= st.gen then return end
+            if not Config.VehicleFlightEnabled then cleanupFlight() return end
+            local c, cr = getCar()
+            if cr and c then
+                local ch = c:FindFirstChild("Chassis")
+                if ch and ch:FindFirstChild("Lift") then
+                    local lf = ch.Lift
+                    lf.MaxForce = ch.AssemblyMass * Workspace.Gravity * 5
+                    local cam = Workspace.CurrentCamera
+                    local move = moveFromCamera(cam)
+                    lf.VectorVelocity = move.Magnitude > 0 and move.Unit * Config.VehicleFlightSpeed or Vector3.zero
+                end
+            end
+        end)
+    elseif Config.FlightMethod == "Raw Velocity" then
+        st.conn = RunService.RenderStepped:Connect(function()
+            if gen ~= st.gen then return end
+            if not Config.VehicleFlightEnabled then cleanupFlight() return end
+            local c, cr = getCar()
+            if cr and c then
+                cr.CanCollide = false
+                local cam = Workspace.CurrentCamera
+                local move = moveFromCamera(cam)
+                cr.AssemblyLinearVelocity = move.Magnitude > 0 and move.Unit * Config.VehicleFlightSpeed or Vector3.zero
+            end
+        end)
+    end
+    return true
+end
+
+local noclipState = { 
+    vehicle = { conn = nil, orig = {}, gen = 0 },
+    player = { conn = nil, orig = {}, gen = 0 }
+}
+
+local function applyNoclipToModel(model, orig)
+    if not model then return end
+    for _, p in ipairs(model:GetDescendants()) do
+        if p:IsA("BasePart") then
+            if orig[p] == nil then orig[p] = p.CanCollide end
+            p.CanCollide = false
+        end
+    end
+end
+
+local function setNoclip(state)
+    local pst = noclipState.player
+    pst.gen += 1
+    if pst.conn then pst.conn:Disconnect() pst.conn = nil end
+    if not state then
+        for part, orig in pairs(pst.orig) do
+            if part and part.Parent then pcall(function() part.CanCollide = orig end) end
+        end
+        table.clear(pst.orig)
+    else
+        local pgen = pst.gen
+        pst.conn = RunService.PreSimulation:Connect(function()
+            if pgen ~= pst.gen then return end
+            local char = player.Character
+            if char then applyNoclipToModel(char, pst.orig) end
+        end)
+    end
+
+    local vst = noclipState.vehicle
+    vst.gen += 1
+    Config.VehicleNoclipEnabled = state
+    if vst.conn then vst.conn:Disconnect() vst.conn = nil end
+    if not state then
+        for part, orig in pairs(vst.orig) do
+            if part and part.Parent then pcall(function() part.CanCollide = orig end) end
+        end
+        table.clear(vst.orig)
+    else
+        local vgen = vst.gen
+        vst.conn = RunService.PreSimulation:Connect(function()
+            if vgen ~= vst.gen then return end
+            local car = getCar()
+            if car then applyNoclipToModel(car, vst.orig) end
+        end)
+    end
+end
+
+local function hopOutAnywhere()
+    local car = getCar()
+    if not car then return end
+    local CarAction = ReplicatedStorage:FindFirstChild("RobRushCars") and ReplicatedStorage.RobRushCars:FindFirstChild("CarAction")
+    if CarAction then
+        CarAction:FireServer("exit", car, "air")
+    end
+end
+
+local AutoShootConn = nil
+local function toggleAutoShoot(state)
+    Config.AutoShootEnabled = state
+    if AutoShootConn then AutoShootConn:Disconnect() AutoShootConn = nil end
+    if state then
+        local accum = 0
+        AutoShootConn = RunService.Heartbeat:Connect(function(dt)
+            if not Config.AutoShootEnabled then return end
+            accum = accum + dt
+            if accum < Config.AutoShootDelay then return end
+            
+            local targetChar, targetPart = getValidTarget()
+            if not targetPart then return end
+            
+            accum = 0
+            pcall(function()
+                VirtualUser:Button1Down(Vector2.new(0, 0))
+                task.wait(0.01)
+                VirtualUser:Button1Up(Vector2.new(0, 0))
+            end)
+        end)
+    end
+end
+
+--============================================================================
+-- OTHER TOGGLES
+--============================================================================
+local function toggleFullbright(state)
+    if state then
+        SavedLighting.Ambient = Lighting.Ambient
+        SavedLighting.OutdoorAmbient = Lighting.OutdoorAmbient
+        SavedLighting.Brightness = Lighting.Brightness
+        SavedLighting.ClockTime = Lighting.ClockTime
+        Lighting.Ambient = Color3.fromRGB(200, 200, 200)
+        Lighting.OutdoorAmbient = Color3.fromRGB(200, 200, 200)
+        Lighting.Brightness = 1
+        Lighting.ClockTime = 12
+    else
+        if SavedLighting.Ambient then Lighting.Ambient = SavedLighting.Ambient end
+        if SavedLighting.OutdoorAmbient then Lighting.OutdoorAmbient = SavedLighting.OutdoorAmbient end
+        if SavedLighting.Brightness then Lighting.Brightness = SavedLighting.Brightness end
+        if SavedLighting.ClockTime then Lighting.ClockTime = SavedLighting.ClockTime end
+    end
+end
+
+local function toggleLootVacuum(state)
+    local LootModule = ReplicatedStorage:FindFirstChild("RobRushCharacter") and ReplicatedStorage.RobRushCharacter:FindFirstChild("Loot")
+    if LootModule then
+        local loot = require(LootModule)
+        if state then
+            if not OriginalTakeTime then OriginalTakeTime = loot.TAKE_TIME end
+            if not OriginalSearchTime then OriginalSearchTime = loot.SEARCH_TIME end
+            loot.TAKE_TIME = 0
+            loot.SEARCH_TIME = 0
+        else
+            if OriginalTakeTime then loot.TAKE_TIME = OriginalTakeTime end
+            if OriginalSearchTime then loot.SEARCH_TIME = OriginalSearchTime end
+        end
+    end
+end
+
+local function toggleGhostCar(state)
+    local car = getCar()
+    if not car then return end
+    if state then
+        for _, part in ipairs(car:GetDescendants()) do
+            if part:IsA("BasePart") then
+                GhostCarOriginalTransparency[part] = part.Transparency
+                part.Transparency = 1
+            end
+        end
+    else
+        for part, orig in pairs(GhostCarOriginalTransparency) do
+            if part and part.Parent then part.Transparency = orig end
+        end
+        table.clear(GhostCarOriginalTransparency)
+    end
+end
+
+local function toggleRainbowCar(state)
+    if RainbowConn then RainbowConn:Disconnect() RainbowConn = nil end
+    if state then
+        RainbowConn = RunService.Heartbeat:Connect(function()
+            local car = getCar()
+            if car then
+                local color = Color3.fromHSV((os.clock() * Config.RainbowSpeed) % 1, 1, 1)
+                for _, part in ipairs(car:GetDescendants()) do
+                    if part:IsA("BasePart") then part.Color = color end
+                end
+            end
+        end)
+    end
+end
+
+local function toggleSpinner(state)
+    if SpinnerConn then SpinnerConn:Disconnect() SpinnerConn = nil end
+    if state then
+        SpinnerStartTime = 0
+        SpinnerConn = RunService.RenderStepped:Connect(function(dt)
+            SpinnerStartTime += dt
+            local car = getCar()
+            if car then
+                car:PivotTo(CFrame.new(car:GetPivot().Position) * CFrame.Angles(0, math.rad(Config.SpinnerSpeed) * SpinnerStartTime, 0))
+            end
+        end)
+    end
+end
+
+local function toggleAntiAim(state)
+    if AntiAimConn then AntiAimConn:Disconnect() AntiAimConn = nil end
+    if state then
+        AntiAimStartTime = 0
+        AntiAimConn = RunService.RenderStepped:Connect(function(dt)
+            if not Config.AntiAimEnabled then return end
+            local char = player.Character
+            if char then
+                local hrp = char:FindFirstChild("HumanoidRootPart")
+                if hrp then
+                    AntiAimStartTime += dt
+                    local angle = math.rad(Config.AntiAimAngle) * AntiAimStartTime * (Config.AntiAimSpeed / 180)
+                    hrp.CFrame = CFrame.new(hrp.CFrame.Position) * CFrame.Angles(0, angle, 0)
+                end
+            end
+        end)
+    end
+end
+
+local function toggleUndergroundResolver(state)
+    if ResolverConn then ResolverConn:Disconnect() ResolverConn = nil end
+    if state then
+        if not Config.VehicleNoclipEnabled then
+            setNoclip(true)
+            safeToggleSet(vnoToggle, true)
+        end
+        ResolverConn = RunService.Stepped:Connect(function()
+            if not Config.UndergroundResolverEnabled then return end
+            local char = player.Character
+            if char then
+                local hrp = char:FindFirstChild("HumanoidRootPart")
+                if hrp then
+                    hrp.AssemblyLinearVelocity = Vector3.new(0, -(Config.UndergroundResolverLevel) + 9.8, 0)
+                end
+            end
+        end)
+    else
+        if Config.VehicleNoclipEnabled then
+            setNoclip(false)
+            safeToggleSet(vnoToggle, false)
+        end
+    end
+end
+
+-- FOV Circle
+local function updateFOVCircle()
+    if not SilentAimFOVCircle then
+        local gui = Instance.new("ScreenGui")
+        gui.Name = "AndrogynousFOV"
+        gui.ResetOnSpawn = false
+        gui.IgnoreGuiInset = true
+        gui.Parent = player:WaitForChild("PlayerGui")
+        SilentAimFOVCircle = Instance.new("Frame")
+        SilentAimFOVCircle.Parent = gui
+        SilentAimFOVCircle.BackgroundTransparency = 1
+        SilentAimFOVCircle.BorderSizePixel = 0
+        SilentAimFOVCircle.AnchorPoint = Vector2.new(0.5, 0.5)
+        local corner = Instance.new("UICorner")
+        corner.CornerRadius = UDim.new(1, 0)
+        corner.Parent = SilentAimFOVCircle
+        local stroke = Instance.new("UIStroke")
+        stroke.Color = Color3.fromRGB(255, 255, 255)
+        stroke.Thickness = 1.5
+        stroke.Transparency = 0.5
+        stroke.Parent = SilentAimFOVCircle
+    end
+    SilentAimFOVCircle.Visible = Config.SilentAimEnabled and Config.SilentAimDrawFOV
+    if SilentAimFOVCircle.Visible then
+        SilentAimFOVCircle.Position = UDim2.new(0.5, 0, 0.5, 0)
+        SilentAimFOVCircle.Size = UDim2.fromOffset(Config.SilentAimFOV * 2, Config.SilentAimFOV * 2)
+    end
+end
+RunService.RenderStepped:Connect(updateFOVCircle)
+
+--============================================================================
+-- UI
+--============================================================================
+local Window = libary:new({name = "Androgynous.hook", accent = Color3.fromRGB(192, 118, 227), textsize = 13, size = UDim2.fromOffset(1248, 1372)})
+
+local MT = Window:page({name = "Movement"})
+local CT = Window:page({name = "Combat"})
+local ET = Window:page({name = "ESP"})
+local ST = Window:page({name = "Stats"})
+local VEH = Window:page({name = "Misc"})
+local SET = Window:page({name = "Settings"})
+
+-- Movement
+local vfly = MT:section({name = "Vehicle Flight", side = "left", size = 200})
+vflyToggle = vfly:toggle({name = "Enable Vehicle Flight", def = false, callback = function(state) setFlight(state) end})
+vfly:dropdown({name = "Flight Method", def = "Default", max = 3, options = {"Default", "Heli Lift", "Raw Velocity"}, callback = function(v) Config.FlightMethod = v end})
+vfly:slider({name = "Flight Speed", def = 120, min = 20, max = 500, rounding = true, callback = function(val) Config.VehicleFlightSpeed = val end})
+vfly:keybind({name = "Flight Keybind", def = Config.VFlyKey, callback = function(key) Config.VFlyKey = key end})
+
+local vno = MT:section({name = "Vehicle Noclip", side = "right", size = 120})
+vnoToggle = vno:toggle({name = "Enable Vehicle Noclip", def = false, callback = function(state) setNoclip(state) end})
+vno:keybind({name = "Noclip Keybind", def = Config.VNoKey, callback = function(key) Config.VNoKey = key end})
+vno:keybind({name = "Hop Out Anywhere", def = Config.HopOutKey, callback = function(key) Config.HopOutKey = key end})
+
+local misc2 = MT:section({name = "Character", side = "right", size = 100})
+misc2:toggle({name = "Climb Bypass", def = false, callback = function(state) Config.ClimbBypass = state if state then enableClimbing() end end})
+
+-- Silent Aim
+local aim = CT:section({name = "Silent Aim", side = "left", size = 320})
+aim:toggle({name = "Silent Aim", def = false, callback = function(state) Config.SilentAimEnabled = state if state and not GunFeelModule then setupGunHook() end end})
+aim:slider({name = "FOV", def = 200, min = 50, max = 800, rounding = true, callback = function(val) Config.SilentAimFOV = val end})
+aim:slider({name = "Max Distance", def = 500, min = 0, max = 2000, rounding = true, callback = function(val) Config.SilentAimMaxDist = val end})
+aim:dropdown({name = "Hitpart", def = "Head", max = 5, options = {"Head","HumanoidRootPart","UpperTorso","LowerTorso","Closest"}, callback = function(val) Config.SilentAimHitpart = val end})
+aim:toggle({name = "Draw FOV Circle", def = true, callback = function(state) Config.SilentAimDrawFOV = state end})
+aim:toggle({name = "Wall Check", def = true, callback = function(state) Config.SilentAimWallCheck = state end})
+aim:toggle({name = "Skip Downed", def = true, callback = function(state) Config.SkipDownedEnabled = state end})
+aim:dropdown({name = "Party Check Mode", def = "None", max = 5, options = {"None","Party Only","Clan Only","Team Only","Ignored Only"}, callback = function(val) Config.PartyCheckMode = val end})
+aim:textbox({name = "Ignored Names", def = "", placeholder = "friend1, friend2", callback = function(text) Config.IgnoredNames = text end})
+
+-- Weapon Mods
+local gunMods = CT:section({name = "Weapon Mods", side = "right", size = 250})
+gunMods:toggle({name = "No Spread", def = false, callback = function(state) Config.NoSpreadEnabled = state if not GunFeelModule then setupGunHook() end end})
+gunMods:toggle({name = "No Recoil", def = false, callback = function(state) Config.NoRecoilEnabled = state if not GunFeelModule then setupGunHook() end end})
+gunMods:toggle({name = "Rapid Fire", def = false, callback = function(state) Config.RapidFireEnabled = state if not GunFeelModule then setupGunHook() end end})
+gunMods:slider({name = "Rapid Fire CD", def = 0.1, min = 0.1, max = 1, rounding = true, callback = function(val) Config.RapidFireCooldown = val end})
+gunMods:toggle({name = "Fast Fire (client)", def = false, callback = function(state) Config.FastFire = state if state then applyWeaponTweaks() end end})
+gunMods:slider({name = "Fast Fire CD", def = 0.03, min = 0.01, max = 0.5, rounding = false, callback = function(val) Config.FastFireCD = val if Config.FastFire then applyWeaponTweaks() end end})
+gunMods:toggle({name = "Big Mag (display)", def = false, callback = function(state) Config.BigMag = state if state then applyWeaponTweaks() end end})
+gunMods:slider({name = "Mag Size", def = 200, min = 30, max = 500, rounding = true, callback = function(val) Config.BigMagValue = val if Config.BigMag then applyWeaponTweaks() end end})
+gunMods:toggle({name = "Big Damage (predict)", def = false, callback = function(state) Config.BigDamage = state if state then applyWeaponTweaks() end end})
+gunMods:toggle({name = "Inf Range", def = false, callback = function(state) Config.InfRangeEnabled = state if state then applyWeaponTweaks() end end})
+gunMods:toggle({name = "WallBang", def = false, callback = function(state) Config.WallBangEnabled = state if not GunFeelModule then setupGunHook() end end})
+gunMods:slider({name = "WallBang Dist", def = 15, min = 5, max = 50, rounding = true, callback = function(val) Config.WallBangDist = val end})
+gunMods:toggle({name = "Auto-Fire", def = false, callback = function(state) toggleAutoShoot(state) end})
+gunMods:slider({name = "Auto-Fire Delay", def = 0.05, min = 0.01, max = 0.5, rounding = false, callback = function(val) Config.AutoShootDelay = val end})
+
+-- AntiAim / Resolver
+local aa = CT:section({name = "Anti-Aim", side = "right", size = 120})
+aa:toggle({name = "Enable Anti-Aim", def = false, callback = function(state) Config.AntiAimEnabled = state toggleAntiAim(state) end})
+aa:slider({name = "Angle", def = 180, min = 0, max = 360, rounding = true, callback = function(val) Config.AntiAimAngle = val end})
+aa:slider({name = "Speed", def = 180, min = 1, max = 1000, rounding = true, callback = function(val) Config.AntiAimSpeed = val end})
+
+local resolver = CT:section({name = "Underground Resolver", side = "right", size = 100})
+resolverToggle = resolver:toggle({name = "Enable Resolver", def = false, callback = function(state) Config.UndergroundResolverEnabled = state toggleUndergroundResolver(state) end})
+resolver:slider({name = "Depth Level", def = 10, min = 1, max = 50, rounding = true, callback = function(val) Config.UndergroundResolverLevel = val end})
+resolver:keybind({name = "Resolver Keybind", def = Config.ResolverKey, callback = function(key) Config.ResolverKey = key end})
+
+-- ESP
+local esp = ET:section({name = "ESP Toggles", side = "left", size = 250})
+espToggle = esp:toggle({name = "Enable ESP", def = false, callback = function(state) ESP.Enabled = state end})
+esp:toggle({name = "Box", def = true, callback = function(state) ESP.Box = state end})
+esp:toggle({name = "Name", def = true, callback = function(state) ESP.Name = state end})
+esp:toggle({name = "Distance", def = true, callback = function(state) ESP.Distance = state end})
+esp:toggle({name = "Weapon", def = true, callback = function(state) ESP.Weapon = state end})
+esp:toggle({name = "Health", def = true, callback = function(state) ESP.Health = state end})
+esp:toggle({name = "Cheater Flag (Red)", def = true, callback = function(state) ESP.CheatCheck = state end})
+esp:slider({name = "Max Distance", def = 2000, min = 100, max = 2000, rounding = true, callback = function(val) ESP.MaxDist = val end})
+esp:dropdown({name = "ESP Filter", def = "All", max = 3, options = {"All","Party Only","Enemies Only"}, callback = function(v) ESP.PartyFilter = v end})
+
+local hudSec = ET:section({name = "HUD Toggles", side = "right", size = 250})
+targetHudToggle = hudSec:toggle({name = "Enable Target HUD", def = true, callback = function(state) Config.TargetHUDEnabled = state TargetFrame.Visible = state end})
+
+-- Stats Tab
+local statsSec = ST:section({name = "Stats", side = "left", size = 250})
+local StatsFrame2 = Instance.new("Frame")
+StatsFrame2.Size = UDim2.new(1, 0, 0, 80)
+StatsFrame2.BackgroundTransparency = 1
+pcall(function() StatsFrame2.Parent = statsSec.frame end)
+pcall(function() StatsFrame2.Parent = statsSec.Frame end)
+pcall(function() StatsFrame2.Parent = statsSec.Container end)
+
+local function createStatLabel(yPos)
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(1, 0, 0, 20)
+    lbl.Position = UDim2.new(0, 0, 0, yPos)
+    lbl.BackgroundTransparency = 1
+    lbl.TextColor3 = Color3.fromRGB(255, 255, 255)
+    lbl.Font = Enum.Font.Code
+    lbl.TextSize = 14
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.Text = ""
+    lbl.Parent = StatsFrame2
+    return lbl
+end
+
+local StatsReportsLabel = createStatLabel(0)
+local StatsKDLabel = createStatLabel(20)
+local StatsPlaytimeLabel = createStatLabel(40)
+
+local function updateStatsDisplay(plrName)
+    if not plrName then return end
+    local plr = Players:FindFirstChild(plrName)
+    if not plr then
+        StatsReportsLabel.Text = "Reports: N/A"
+        StatsKDLabel.Text = "K/D: N/A"
+        StatsPlaytimeLabel.Text = "Playtime: N/A"
+        return
+    end
+    local stats = getStats(plr)
+    StatsReportsLabel.Text = "Reports: " .. tostring(stats.Reports)
+    StatsKDLabel.Text = "K/D: " .. string.format("%.2f", stats.KD)
+    StatsPlaytimeLabel.Text = "Playtime: " .. tostring(stats.Playtime) .. "h"
+end
+
+local playerList = {}
+for _, p in ipairs(Players:GetPlayers()) do table.insert(playerList, p.Name) end
+
+statsSec:dropdown({name = "Select Player", def = player.Name, max = 10, options = playerList, callback = function(n) updateStatsDisplay(n) end})
+updateStatsDisplay(player.Name)
+
+Players.PlayerAdded:Connect(function(p) table.insert(playerList, p.Name) end)
+Players.PlayerRemoving:Connect(function(p)
+    for i, name in ipairs(playerList) do
+        if name == p.Name then table.remove(playerList, i) break end
+    end
+end)
+
+-- Misc
+local veh = VEH:section({name = "Vehicle", side = "left", size = 250})
+veh:toggle({name = "Ghost Car", def = false, callback = function(state) toggleGhostCar(state) end})
+veh:toggle({name = "Rainbow Car", def = false, callback = function(state) toggleRainbowCar(state) end})
+veh:toggle({name = "Car Spinner", def = false, callback = function(state) toggleSpinner(state) end})
+veh:toggle({name = "Loot Vacuum", def = false, callback = function(state) toggleLootVacuum(state) end})
+veh:toggle({name = "Fullbright", def = false, callback = function(state) toggleFullbright(state) end})
+
+local effects = VEH:section({name = "Effects", side = "right", size = 250})
+effects:toggle({name = "Tracers", def = false, callback = function(state) Config.TracersEnabled = state end})
+effects:dropdown({name = "Tracer Type", def = "Simple Beam", max = 3, options = {"Simple Beam","Lightning Beam","Hearts"}, callback = function(val) Config.TracerType = val end})
+effects:colorpicker({name = "Tracer Color", cpname = "", def = Color3.fromRGB(255,255,255), callback = function(color) Config.TracerColor = color end})
+effects:toggle({name = "Hit Sounds", def = false, callback = function(state) Config.HitSoundsEnabled = state end})
+effects:dropdown({name = "Hit Sound", def = "Skeet", max = 3, options = {"Skeet","Dog","Fart"}, callback = function(val) Config.HitSoundType = val end})
+
+makefolder("AndrogynousConfigs")
+local cfg = SET:section({name = "Configuration", side = "left", size = 250})
+local configLoader = cfg:configloader({folder = "AndrogynousConfigs"})
+local unloadSec = SET:section({name = "Unload", side = "right", size = 100})
+unloadSec:button({name = "Unload Script", callback = function() Window:Unload() end})
+
+--============================================================================
+-- GLOBAL KEYBINDS
+--============================================================================
+local keyHeld = {}
+local function matchesKey(inputKey, cfgKey)
+    return cfgKey ~= nil and cfgKey ~= Enum.KeyCode.Unknown and inputKey == cfgKey
+end
+
+UserInputService.InputBegan:Connect(function(input, gameProcessed)
+    if gameProcessed and input.UserInputType == Enum.UserInputType.Keyboard then
+        local okKeys = { [Enum.KeyCode.W]=true, [Enum.KeyCode.A]=true, [Enum.KeyCode.S]=true, [Enum.KeyCode.D]=true, [Enum.KeyCode.Space]=true, [Enum.KeyCode.LeftControl]=true }
+        if okKeys[input.KeyCode] then return end
+    end
+    if input.UserInputType ~= Enum.UserInputType.Keyboard then return end
+    if keyHeld[input.KeyCode] then return end
+    keyHeld[input.KeyCode] = true
+
+    if matchesKey(input.KeyCode, Config.VFlyKey) then
+        local s = not Config.VehicleFlightEnabled
+        setFlight(s)
+        safeToggleSet(vflyToggle, s)
+    elseif matchesKey(input.KeyCode, Config.VNoKey) then
+        local s = not Config.VehicleNoclipEnabled
+        setNoclip(s)
+        safeToggleSet(vnoToggle, s)
+    elseif matchesKey(input.KeyCode, Config.ResolverKey) then
+        local s = not Config.UndergroundResolverEnabled
+        Config.UndergroundResolverEnabled = s
+        toggleUndergroundResolver(s)
+        safeToggleSet(resolverToggle, s)
+    elseif matchesKey(input.KeyCode, Config.HopOutKey) then
+        hopOutAnywhere()
+    end
+end)
+
+UserInputService.InputEnded:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.Keyboard then
+        keyHeld[input.KeyCode] = nil
+    end
+end)
+
+CT:openpage()
